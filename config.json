@@ -1,0 +1,7 @@
+{
+  "update_interval_minutes": 30,
+  "api_timeout_seconds": 10,
+  "show_warnings": true,
+  "embed_color": "#00A8FF",
+  "footer_text": "Auto-updates every {minutes} min • DBG Census & Fisu"
+}

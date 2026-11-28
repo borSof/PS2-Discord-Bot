@@ -1,13 +1,16 @@
 import asyncio
+import json
 import logging
 import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 import aiohttp
 import discord
+from discord import app_commands
 from discord.ext import tasks
 from dotenv import load_dotenv
 
@@ -18,6 +21,17 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("ps2_status_bot")
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.json"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "update_interval_minutes": 30,
+    "api_timeout_seconds": 10,
+    "show_warnings": True,
+    "embed_color": "#00A8FF",
+    "footer_text": "Auto-updates every {minutes} min • DBG Census & Fisu",
+}
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 RAW_SERVICE_ID = os.getenv("CENSUS_SERVICE_ID", "s:example").strip()
@@ -52,13 +66,6 @@ WORLD_FALLBACK_NAMES: dict[str, str] = {
     "2000": "Ceres",
 }
 
-FACTION_ID_TO_TAG: dict[str, str] = {
-    "1": "VS",
-    "2": "NC",
-    "3": "TR",
-    "4": "NSO",
-}
-
 STATE_PRIORITY: dict[str, int] = {
     "Alert": 0,
     "Unstable Alert": 1,
@@ -76,6 +83,93 @@ STATE_BADGES: dict[str, str] = {
     "Locked": "🔒 Locked",
     "Unknown": "⚪ Unknown",
 }
+
+
+@dataclass
+class BotConfig:
+    update_interval_minutes: int = 30
+    api_timeout_seconds: int = 10
+    show_warnings: bool = True
+    embed_color: discord.Color = field(
+        default_factory=lambda: discord.Color(0x00A8FF)
+    )
+    footer_text: str = "Auto-updates every {minutes} min • DBG Census & Fisu"
+
+
+def _parse_hex_color(value: Any, fallback: int = 0x00A8FF) -> discord.Color:
+    if isinstance(value, int) and 0 <= value <= 0xFFFFFF:
+        return discord.Color(value)
+    if isinstance(value, str):
+        cleaned = value.strip().lstrip("#")
+        if len(cleaned) == 6:
+            try:
+                return discord.Color(int(cleaned, 16))
+            except ValueError:
+                pass
+    logger.warning(
+        "Invalid embed_color %r in config.json; falling back to #%06X",
+        value,
+        fallback,
+    )
+    return discord.Color(fallback)
+
+
+def load_config(path: Path = CONFIG_PATH) -> BotConfig:
+    raw: dict[str, Any] = dict(DEFAULT_CONFIG)
+    if path.exists():
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                raw.update(loaded)
+            else:
+                logger.warning("config.json must contain a JSON object; using defaults.")
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to load %s (%s); using defaults.", path, exc)
+    else:
+        logger.warning("%s not found; using default configuration.", path)
+
+    interval = _safe_int(
+        raw.get("update_interval_minutes"),
+        DEFAULT_CONFIG["update_interval_minutes"],
+    )
+    if interval < 1:
+        logger.warning("update_interval_minutes must be >= 1; falling back to default.")
+        interval = DEFAULT_CONFIG["update_interval_minutes"]
+
+    timeout = _safe_int(
+        raw.get("api_timeout_seconds"),
+        DEFAULT_CONFIG["api_timeout_seconds"],
+    )
+    if timeout < 1:
+        logger.warning("api_timeout_seconds must be >= 1; falling back to default.")
+        timeout = DEFAULT_CONFIG["api_timeout_seconds"]
+
+    show_warnings = bool(raw.get("show_warnings", DEFAULT_CONFIG["show_warnings"]))
+    embed_color = _parse_hex_color(raw.get("embed_color", DEFAULT_CONFIG["embed_color"]))
+
+    footer_raw = raw.get("footer_text", DEFAULT_CONFIG["footer_text"])
+    footer_text = (
+        footer_raw
+        if isinstance(footer_raw, str) and footer_raw.strip()
+        else DEFAULT_CONFIG["footer_text"]
+    )
+
+    cfg = BotConfig(
+        update_interval_minutes=interval,
+        api_timeout_seconds=timeout,
+        show_warnings=show_warnings,
+        embed_color=embed_color,
+        footer_text=footer_text,
+    )
+    logger.info(
+        "Loaded config: interval=%d min, timeout=%ds, show_warnings=%s, color=%s",
+        cfg.update_interval_minutes,
+        cfg.api_timeout_seconds,
+        cfg.show_warnings,
+        cfg.embed_color,
+    )
+    return cfg
 
 
 @dataclass
@@ -226,7 +320,6 @@ def parse_continents_and_alerts(
             cont.tr_pct = round((tr_ter / total_ter) * 100, 1)
             cont.neutral_pct = round((no_ter / total_ter) * 100, 1)
 
-            # Same continent state heuristic as Planetside-Rainmeter
             unique_factions = set(faction_ids)
             if len(unique_factions) <= 2:
                 cont.state = "Locked"
@@ -390,16 +483,19 @@ def _format_pct(count: int, total: int) -> str:
     return f"{(count / total) * 100:.1f}%"
 
 
-def build_status_embed(snapshot: ServerSnapshot) -> discord.Embed:
+def build_status_embed(
+    snapshot: ServerSnapshot, config: Optional[BotConfig] = None
+) -> discord.Embed:
+    cfg = config or CONFIG
     has_alert = any(c.alerts for c in snapshot.continents)
     if not snapshot.server_online:
         color = discord.Color.dark_grey()
         status_label = "🔴 Offline / Locked"
     elif has_alert:
-        color = discord.Color.red()
+        color = cfg.embed_color
         status_label = "🟢 Online • 🚨 Alert Active"
     else:
-        color = discord.Color.green()
+        color = cfg.embed_color
         status_label = "🟢 Online"
 
     embed = discord.Embed(
@@ -409,7 +505,6 @@ def build_status_embed(snapshot: ServerSnapshot) -> discord.Embed:
         timestamp=datetime.now(timezone.utc),
     )
 
-    # Population section
     pop = snapshot.population
     if pop.available:
         pop_lines = [
@@ -435,7 +530,6 @@ def build_status_embed(snapshot: ServerSnapshot) -> discord.Embed:
             inline=False,
         )
 
-    # Continents & Alerts section
     continent_lines: list[str] = []
     for cont in snapshot.continents:
         badge = STATE_BADGES.get(cont.state, cont.state)
@@ -463,29 +557,50 @@ def build_status_embed(snapshot: ServerSnapshot) -> discord.Embed:
         inline=False,
     )
 
-    if snapshot.warnings:
+    if cfg.show_warnings and snapshot.warnings:
         embed.add_field(
             name="⚠️ Warnings",
             value="\n".join(f"• {w}" for w in snapshot.warnings),
             inline=False,
         )
 
-    embed.set_footer(
-        text=f"World ID: {snapshot.world_id} • Auto-updates every 2 min • DBG Census & Fisu"
-    )
+    try:
+        footer_body = cfg.footer_text.format(minutes=cfg.update_interval_minutes)
+    except (KeyError, ValueError):
+        footer_body = cfg.footer_text
+
+    embed.set_footer(text=f"World ID: {snapshot.world_id} • {footer_body}")
     return embed
 
 
+CONFIG = load_config()
+
+
 class PS2StatusBot(discord.Client):
-    def __init__(self) -> None:
+    def __init__(self, config: BotConfig) -> None:
         intents = discord.Intents.default()
         super().__init__(intents=intents)
+        self.config = config
+        self.tree = app_commands.CommandTree(self)
         self.http_session: Optional[aiohttp.ClientSession] = None
         self.status_message_id: Optional[int] = None
 
+    def ensure_http_session(self) -> aiohttp.ClientSession:
+        if self.http_session is None or self.http_session.closed:
+            timeout = aiohttp.ClientTimeout(total=self.config.api_timeout_seconds)
+            self.http_session = aiohttp.ClientSession(timeout=timeout)
+        return self.http_session
+
     async def setup_hook(self) -> None:
-        timeout = aiohttp.ClientTimeout(total=20)
-        self.http_session = aiohttp.ClientSession(timeout=timeout)
+        self.ensure_http_session()
+        self.update_status_loop.change_interval(
+            minutes=self.config.update_interval_minutes
+        )
+        try:
+            synced = await self.tree.sync()
+            logger.info("Synced %d slash command(s).", len(synced))
+        except discord.DiscordException as exc:
+            logger.error("Failed to sync slash commands: %s", exc)
 
     async def close(self) -> None:
         if self.update_status_loop.is_running():
@@ -495,7 +610,11 @@ class PS2StatusBot(discord.Client):
         await super().close()
 
     async def on_ready(self) -> None:
-        logger.info("Logged in as %s (ID: %s)", self.user, self.user.id if self.user else "?")
+        logger.info(
+            "Logged in as %s (ID: %s)",
+            self.user,
+            self.user.id if self.user else "?",
+        )
         if not self.update_status_loop.is_running():
             self.update_status_loop.start()
 
@@ -516,7 +635,10 @@ class PS2StatusBot(discord.Client):
             return None
         try:
             async for message in channel.history(limit=50):
-                if message.author.id == self.user.id:
+                if (
+                    message.author.id == self.user.id
+                    and getattr(message, "interaction_metadata", None) is None
+                ):
                     logger.info(
                         "Found existing bot message (ID: %s) in channel %s",
                         message.id,
@@ -541,7 +663,9 @@ class PS2StatusBot(discord.Client):
                     logger.info("Updated existing status message (ID: %s)", existing.id)
                     return
                 except discord.DiscordException as exc:
-                    logger.warning("Failed editing existing message %s: %s", existing.id, exc)
+                    logger.warning(
+                        "Failed editing existing message %s: %s", existing.id, exc
+                    )
                     self.status_message_id = None
 
         if self.status_message_id is not None:
@@ -557,7 +681,11 @@ class PS2StatusBot(discord.Client):
                 )
                 self.status_message_id = None
             except discord.DiscordException as exc:
-                logger.error("Failed editing status message %s: %s", self.status_message_id, exc)
+                logger.error(
+                    "Failed editing status message %s: %s",
+                    self.status_message_id,
+                    exc,
+                )
                 return
 
         try:
@@ -567,15 +695,12 @@ class PS2StatusBot(discord.Client):
         except discord.DiscordException as exc:
             logger.error("Failed to send status message: %s", exc)
 
-    @tasks.loop(minutes=2)
+    @tasks.loop(minutes=CONFIG.update_interval_minutes)
     async def update_status_loop(self) -> None:
-        if self.http_session is None or self.http_session.closed:
-            timeout = aiohttp.ClientTimeout(total=20)
-            self.http_session = aiohttp.ClientSession(timeout=timeout)
-
+        session = self.ensure_http_session()
         logger.info("Fetching PlanetSide 2 server status for world %s...", WORLD_ID)
-        snapshot = await fetch_server_snapshot(self.http_session)
-        embed = build_status_embed(snapshot)
+        snapshot = await fetch_server_snapshot(session)
+        embed = build_status_embed(snapshot, self.config)
         await self._upsert_status_message(embed)
 
     @update_status_loop.before_loop
@@ -587,13 +712,34 @@ class PS2StatusBot(discord.Client):
         logger.exception("Unhandled error in update_status_loop: %s", error)
 
 
+bot = PS2StatusBot(config=CONFIG)
+
+
+@bot.tree.command(
+    name="status",
+    description="Show the current PlanetSide 2 server status, continents, and population",
+)
+async def status_command(interaction: discord.Interaction) -> None:
+    await interaction.response.defer()
+    try:
+        session = bot.ensure_http_session()
+        snapshot = await fetch_server_snapshot(session)
+        embed = build_status_embed(snapshot, bot.config)
+        await interaction.followup.send(embed=embed)
+    except Exception as exc:
+        logger.exception("Error while running /status command: %s", exc)
+        await interaction.followup.send(
+            "⚠️ Failed to fetch PlanetSide 2 server status. Please try again shortly.",
+            ephemeral=True,
+        )
+
+
 def main() -> None:
     if not DISCORD_TOKEN:
         raise RuntimeError("DISCORD_TOKEN is not set in .env")
     if not CHANNEL_ID:
         raise RuntimeError("CHANNEL_ID is not set in .env")
 
-    bot = PS2StatusBot()
     bot.run(DISCORD_TOKEN)
 
 
