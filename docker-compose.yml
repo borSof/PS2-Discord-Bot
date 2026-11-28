@@ -1,0 +1,7 @@
+services:
+  ps2-bot:
+    build: .
+    container_name: ps2-bot
+    restart: unless-stopped
+    env_file:
+      - .env
